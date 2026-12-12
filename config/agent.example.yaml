@@ -1,0 +1,106 @@
+# Конфиг агента: секреты — только путями к файлам секрет-хранилища.
+# Рабочая копия живёт вне git (например ~/.config/review/agent.yaml):
+# скопируй, подставь свои пути и запускай `agent --config <путь> …`.
+
+# Состояние агента: журнал, память ревью, курсоры.
+store: /var/lib/review/agent.sqlite3
+
+# Папка ролей.
+roles_dir: roles
+
+# GitLab — клиент в процессе агента (gitlab/): чтение, замечания и ответы в тредах MR.
+gitlab:
+  url: https://gitlab.example.org
+  token_file: /path/to/secret-store/gitlab.token
+  # masking_rules_file: /etc/review/gitlab-masking.json
+
+models:
+  # Маршрут основного цикла ревью (agr:model-routes). endpoint можно увести на
+  # полный endpoint метода; параметры интерпретирует адаптер API.
+  review:
+    backend: openai_chat
+    profile: deepseek
+    endpoint: https://api.deepseek.com/chat/completions
+    model: deepseek-v4-pro
+    api_key_file: /path/to/secret-store/deepseek.key
+    max_tokens: 16000
+    effort: high
+    thinking: {type: enabled}
+    # Цены не заданы: стоимость неизвестна, тариф зависит от времени суток.
+    # Запасной поставщик: свой диалект, endpoint и ключ.
+    # fallback:
+    #   backend: claude
+    #   endpoint: https://api.anthropic.com/v1/messages
+    #   model: <доступная-модель>
+    #   api_key_file: /path/to/secret-store/anthropic.key
+    # Для OpenAI Responses: backend: openai_responses, без profile/thinking;
+    # endpoint: https://api.openai.com/v1/responses
+
+# Реакции на ответы в своих тредах MR (`req:review-reactions`): скан обсуждений
+# MR из недавних ревью, ответ — малым прогоном в тот же тред. Идущие ревью
+# реакция не прерывает. Секции нет — работают значения по умолчанию.
+reactions:
+  interval_seconds: 60   # цикл опроса тредов
+  recent_days: 7         # брать MR с ревью не старше
+  max_replies_per_cycle: 2
+
+# Поле внимания ревьювера (`req:review-attention`). Список people задан —
+# автономно берутся только MR этих авторов, затрагивающие их строки (blame целевой
+# ветки) или с явно запрошенным ревью на аккаунт бота. Список пуст — берутся все
+# MR проектов watch.projects. Явная просьба человека не ограничена.
+attention:
+  people:
+    - {username: dev1, name: "Разработчик Один"}
+    - {username: dev2, name: "Разработчик Два"}
+  watch:
+    # Членство GitLab обновляется при старте и каждые 10 минут; кэш — в базе.
+    # Список на случай недоступности API без кэша, а при пустом people — зона:
+    # projects: [group/service]
+    max_age_days: 7          # MR старше по updated_at не берутся
+    interval_seconds: 600   # страховочная сверка; webhook будит очередь сразу
+    max_concurrent_reviews: 2  # старое имя max_reviews_per_cycle принимается как alias
+    blame_files: 8          # файлов на MR уходит в blame
+    max_attempts: 3         # попыток ревью на head SHA, дальше MR ждёт человека
+    retry_backoff_seconds: 1800  # пауза после первой неудачи, дальше вдвое больше
+
+limits:
+  # model_requests: 1    # запросов к моделям одновременно; без строки — не ограничено
+  repeat_context_files: 8       # верхняя граница малой поправки
+  repeat_context_bytes: 24000   # патч, открытые замечания и окна
+  llm_steps: 40          # шагов на ответ в обсуждении MR; основное ревью — 500 000 свежих токенов
+  notes_per_review: 20   # заметок на одно ревью
+  notes_per_hour: 60
+  publish_nits: false   # nit остаются в отчёте и журнале, в MR не публикуются
+  publish_minor_assumptions: false  # minor-предположения (кроме security) — так же: в отчёте и журнале
+  coverage_topup_ratio: 0.10  # не прочитано не больше 10% файлов MR — ревью получает шаги дочитать (0 — выключено)
+  coverage_topup_steps: 10    # совместимость: 0 отключает дочитывание, положительное значение включает
+# Необязательно: GitLab должен видеть этот адрес. TLS — на reverse proxy.
+# В Settings > Webhooks: URL http(s)://<адрес>/gitlab/events,
+# Secret token — содержимое файла; события Push, Merge request и Comments.
+# webhook:
+#   listen: "127.0.0.1:8934"
+#   secret_file: /path/to/secret-store/gitlab-webhook-token
+
+# Необязательно: веб-интерфейс управления для `watch`. Пароля нет — только
+# loopback-адрес; с другой машины через SSH-туннель.
+# web:
+#   listen: "127.0.0.1:8935"
+
+# Экспериментально (README, «Контракты между сервисами»): какие соседние сервисы
+# задевает правка. Считается без модели по полям сообщений из общей YAML-схемы,
+# среди проектов `attention.watch.projects`, чей манифест зависит от схемы.
+# Участвует в ревью и в `agent contracts <project!iid>...` (только чтение,
+# первым аргументом).
+# contracts:
+#   manifest: debian/control
+#   schemes:
+#     - package: example-scheme
+#       project: group/scheme-repo
+#       files: [yaml/messages.yaml]
+
+# Optional knowledge indexes for the `lookup` tool (see README, "Индексы знаний").
+# Built by scripts/build_rag_index.py; usage is shown on the web "Модели" page.
+# rag:
+#   - name: kb
+#     index: /path/to/knowledge.bin
+#     description: Reference for the shared framework, built at a fixed revision

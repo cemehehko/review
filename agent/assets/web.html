@@ -1,0 +1,392 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ревьювер</title>
+<link rel="icon" href="data:,">
+<style>
+:root { color-scheme: light dark; --line: #8884; --muted: #888; --bad: #c33; --ok: #2a7; --warn: #b80; }
+body { margin: 0 auto; max-width: 70rem; padding: 1rem; font: 14px/1.45 system-ui, sans-serif; }
+header { display: flex; gap: 1rem; align-items: baseline; flex-wrap: wrap; border-bottom: 1px solid var(--line); padding-bottom: .5rem; }
+header h1 { font-size: 1.2rem; margin: 0; }
+h2 { font-size: 1rem; margin: 1.5rem 0 .5rem; }
+.grow { flex: 1; }
+.badge { padding: .1rem .5rem; border: 1px solid currentColor; border-radius: 1rem; }
+.idle { color: var(--muted); }
+.working { color: var(--ok); }
+.paused, .model_paused { color: var(--warn); }
+.bad { color: var(--bad); }
+.muted { color: var(--muted); }
+.card { border: 1px solid var(--line); border-radius: .5rem; padding: .75rem; margin-bottom: .5rem; }
+.row { display: flex; gap: 1.5rem; flex-wrap: wrap; align-items: baseline; }
+.stat b { display: block; font-size: 1.2rem; font-variant-numeric: tabular-nums; }
+.stat span { color: var(--muted); }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { border-bottom: 1px solid var(--line); padding: .3rem .5rem; text-align: right; white-space: nowrap; }
+th:first-child, td:first-child { text-align: left; }
+.history th, .history td:nth-child(-n+4) { text-align: left; }
+#filter input[type="number"] { flex: 0 0 8rem; }
+th { color: var(--muted); font-weight: normal; }
+button, input { font: inherit; padding: .25rem .6rem; }
+.note { white-space: pre-wrap; margin: .5rem 0 0; font: inherit; }
+form { display: flex; gap: .5rem; margin-bottom: .5rem; }
+form input { flex: 1; min-width: 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Ревьювер</h1>
+  <a href="/">Состояние</a>
+  <a href="/history">История</a>
+  <a href="/models">Модели</a>
+  <span class="grow"></span>
+  <span id="link" class="muted">подключение…</span>
+</header>
+<div id="error" class="bad" role="alert"></div>
+<main id="home" hidden>
+  <h2 class="row"><span>Сейчас</span> <span id="status" class="badge idle">—</span> <button id="pause" type="button" hidden></button></h2>
+  <div id="tasks"></div>
+  <h2>Подключения</h2>
+  <div class="scroll"><table id="connections"></table></div>
+  <h2 id="approvals-title" hidden>Ждут подтверждения: request changes</h2>
+  <div id="approvals"></div>
+  <h2 id="queue-title">Очередь</h2>
+  <form id="add">
+    <input id="mr" type="url" placeholder="Ссылка на merge request — поставить на ревью" required>
+    <button>В очередь</button>
+  </form>
+  <div class="scroll"><table id="queue"></table></div>
+</main>
+<main id="history" hidden>
+  <h2 id="history-title">История</h2>
+  <form id="filter">
+    <input id="project" placeholder="Проект или часть пути">
+    <input id="iid" type="number" min="1" placeholder="Номер MR">
+    <button>Найти</button>
+    <button id="clear" type="button">Сбросить</button>
+  </form>
+  <div class="scroll"><table id="runs" class="history"></table></div>
+  <p class="row"><button id="newer" type="button">← Новее</button><span id="pages" class="muted"></span><button id="older" type="button">Старее →</button></p>
+</main>
+<main id="models" hidden>
+  <h2>Пул моделей</h2>
+  <div id="pool"></div>
+  <h2>RAG: подключённые индексы знаний</h2>
+  <div id="rag"></div>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const num = n => new Intl.NumberFormat("ru-RU").format(n);
+const money = (cost, unpriced) => cost.toFixed(4) + (unpriced ? " + " + num(unpriced) + " без цены" : "");
+const clock = unix => new Date(unix * 1000).toLocaleTimeString("ru-RU");
+const onModels = location.pathname === "/models";
+const onHistory = location.pathname === "/history";
+let state = null;
+
+// Только textContent: пути и имена приходят извне.
+function el(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+    else if (value !== null && value !== undefined) node.setAttribute(key, value);
+  }
+  node.append(...children.filter(c => c !== null && c !== undefined));
+  return node;
+}
+
+function fail(text) { $("error").textContent = text; }
+
+async function post(path, body) {
+  fail("");
+  try {
+    const response = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Review-Action": "1" },
+      body: JSON.stringify(body || {}),
+    });
+    if (!response.ok) { fail((await response.json()).error); return false; }
+    return true;
+  } catch (error) {
+    fail("Бот не отвечает: " + error.message);
+    return false;
+  }
+}
+
+const mr = item => {
+  const name = item.project + (item.iid ? "!" + item.iid : "");
+  return item.url ? el("a", { href: item.url, target: "_blank", rel: "noreferrer" }, name) : el("span", {}, name);
+};
+
+const moment = value => new Date(value).toLocaleString("ru-RU",
+  { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
+
+const stat = (title, value, id) => el("div", { class: "stat" }, el("b", id ? { id } : {}, value), el("span", {}, title));
+
+function duration(seconds) {
+  seconds = Math.max(0, Math.floor(seconds));
+  const two = n => String(n).padStart(2, "0");
+  const hours = Math.floor(seconds / 3600);
+  return (hours ? hours + ":" : "") + two(Math.floor(seconds / 60) % 60) + ":" + two(seconds % 60);
+}
+
+function tick() {
+  for (const node of document.querySelectorAll("[data-started]"))
+    node.textContent = duration(Date.now() / 1000 - node.dataset.started);
+}
+
+function taskCard(task) {
+  const s = task.spent;
+  const elapsed = stat("прошло", "");
+  elapsed.firstChild.setAttribute("data-started", task.started);
+  const abort = el("button", { type: "button", onclick: () => {
+    if (confirm("Прервать " + task.project + "!" + task.iid + "? Эта ревизия не будет проверяться до нового коммита."))
+      post("/api/tasks/" + task.id + "/abort");
+  } }, "Прервать");
+  abort.disabled = !task.can_abort;
+  return el("div", { class: "card" },
+    el("div", { class: "row" },
+      el("b", {}, task.kind === "reply" ? "Ответ в треде " : "Ревью "), mr(task),
+      el("span", { class: "muted" }, task.phase),
+      el("span", { class: "grow" }), abort),
+    el("div", { class: "row" },
+      elapsed,
+      stat("вход", num(s.input)),
+      stat("выход", num(s.output)),
+      stat("из кеша", num(s.cache_read)),
+      stat("в кеш", num(s.cache_write)),
+      stat("вызовов модели", num(s.calls)),
+      stat("стоимость", money(s.cost, s.unpriced))),
+    el("div", { class: "muted" },
+      "модель: " + (s.model || "ещё не отвечала") + (s.tool ? " · последний инструмент: " + s.tool : "")));
+}
+
+function approvalCard(item) {
+  const answer = (verb, question) => () => {
+    if (!question || confirm(question)) post("/api/approvals/" + item.id + "/" + verb);
+  };
+  return el("div", { class: "card" },
+    el("div", { class: "row" },
+      el("b", {}, mr({ project: item.path, iid: item.iid, url: item.url })),
+      el("span", { class: "muted" }, "коммит " + item.head_sha.slice(0, 8) + " · ждёт до " + clock(item.expires)),
+      el("span", { class: "grow" }),
+      el("button", { type: "button", onclick: answer("yes", "Поставить request changes на " + item.path + "!" + item.iid + "?") }, "Поставить"),
+      el("button", { type: "button", onclick: answer("no") }, "Отклонить")),
+    el("pre", { class: "note" }, item.note));
+}
+
+function queueRow(item, index) {
+  const waiting = item.ready * 1000 > Date.now();
+  const where = item.active ? "в работе" : waiting ? "повтор после " + clock(item.ready) : "ждёт отбора";
+  const target = { project: item.project, iid: item.iid };
+  const buttons = item.active ? null : el("span", {},
+    el("button", { type: "button", onclick: () => post("/api/queue/front", target) }, "В начало"), " ",
+    el("button", { type: "button", onclick: () => post("/api/queue/remove", target) }, "Убрать"));
+  return el("tr", {},
+    el("td", {}, mr(item)),
+    el("td", {}, String(index + 1)),
+    el("td", {}, item.updated ? moment(item.updated) : "—"),
+    el("td", {}, where + (item.manual ? " · по запросу" : "")),
+    el("td", {}, buttons));
+}
+
+const STATUS = { idle: "ждёт работу", working: "работает", paused: "на паузе", model_paused: "ждёт восстановления модели" };
+
+function renderState() {
+  let status = STATUS[state.status];
+  if (state.model_paused_until) status += " (модель до " + clock(state.model_paused_until) + ")";
+  if (state.scans) status += " · сверяет проекты: " + state.scans;
+  $("status").textContent = status;
+  $("status").className = "badge " + state.status;
+  $("pause").hidden = false;
+  $("pause").textContent = state.paused ? "Возобновить" : "Пауза";
+  $("tasks").replaceChildren(...(state.tasks.length
+    ? state.tasks.map(taskCard)
+    : [el("p", { class: "muted" }, state.paused ? "Новые задачи не берутся." : "Задач нет.")]));
+  $("connections").replaceChildren(...(state.connections.length
+    ? state.connections.map(c => el("tr", {},
+        el("td", {}, c.name),
+        el("td", { class: c.ok ? null : "bad" }, c.ok ? "подключено" : "нет связи"),
+        el("td", {}, c.detail),
+        el("td", { class: "muted" }, c.address),
+        el("td", { class: "muted" }, clock(c.checked))))
+    : [el("tr", {}, el("td", { class: "muted" }, "проверяются…"))]));
+  $("approvals-title").hidden = !state.approvals.length;
+  $("approvals").replaceChildren(...state.approvals.map(approvalCard));
+  $("queue-title").textContent = "Очередь: " + state.queue.length;
+  $("queue").replaceChildren(...(state.queue.length
+    ? [el("tr", {}, ...["Merge request", "№", "MR изменён", "Состояние", ""].map(t => el("th", {}, t))), ...state.queue.map(queueRow)]
+    : []));
+  tick();
+}
+
+const RUN_STATES = { done: "готово", failed: "ошибка", interrupted: "оборвано", cancelled: "прервано вручную",
+  model_down: "модель не ответила", busy: "MR был занят" };
+const VERDICTS = { changes_requested: "нужны правки", approve_recommended: "можно принять",
+  needs_human: "нужен человек", inconclusive: "не разобрано" };
+const filter = { project: "", iid: "", page: 1 };
+let asked = 0;
+
+function runRow(run) {
+  const result = (RUN_STATES[run.state] || run.state) + (run.verdict ? ": " + (VERDICTS[run.verdict] || run.verdict) : "");
+  return el("tr", {},
+    el("td", {}, moment(run.finished * 1000)),
+    el("td", {}, mr(run)),
+    el("td", {}, run.reply ? "ответ в треде" : "ревью"),
+    el("td", { title: run.reason, class: run.state === "done" ? null : "bad" }, result),
+    el("td", {}, duration(run.finished - run.started)),
+    el("td", {}, num(run.input)),
+    el("td", {}, num(run.output)),
+    el("td", {}, num(run.cache_read)),
+    el("td", { title: "обращения к индексам знаний (lookup)" }, run.rag_calls ? num(run.rag_calls) : "—"),
+    el("td", {}, money(run.cost, run.unpriced)));
+}
+
+async function loadHistory() {
+  const request = ++asked;
+  try {
+    const response = await fetch("/api/history?" + new URLSearchParams(filter));
+    const data = await response.json();
+    // Ответ на прежний фильтр или страницу не затирает новый.
+    if (request !== asked) return;
+    if (!response.ok) return fail(data.error);
+    const last = Math.max(1, Math.ceil(data.total / data.per_page));
+    if (filter.page > last) { filter.page = last; return loadHistory(); }
+    $("history-title").textContent = "История: " + data.total;
+    $("runs").replaceChildren(...(data.rows.length
+      ? [el("tr", {}, ...["Завершён", "Merge request", "Тип", "Результат", "Длился", "Вход", "Выход", "Из кеша", "RAG", "Стоимость"]
+          .map(t => el("th", {}, t))), ...data.rows.map(runRow)]
+      : [el("tr", {}, el("td", {}, "Ничего не найдено."))]));
+    $("pages").textContent = "страница " + filter.page + " из " + last;
+    $("newer").disabled = filter.page <= 1;
+    $("older").disabled = filter.page >= last;
+  } catch (error) {
+    fail("Бот не отвечает: " + error.message);
+  }
+}
+
+function search() {
+  filter.project = $("project").value;
+  filter.iid = $("iid").value;
+  filter.page = 1;
+  loadHistory();
+}
+
+const PERIODS = [["day", "Сутки"], ["week", "7 дней"], ["month", "30 дней"]];
+const COLUMNS = [["calls", "Вызовы"], ["input", "Вход"], ["output", "Выход"], ["cache_read", "Из кеша"], ["cache_write", "В кеш"]];
+
+function usageTable(usage) {
+  return el("div", { class: "scroll" }, el("table", {},
+    el("tr", {}, el("th", {}, "Период"), ...COLUMNS.map(c => el("th", {}, c[1])), el("th", {}, "Стоимость")),
+    ...PERIODS.map(([key, title]) => el("tr", {},
+      el("td", {}, title),
+      ...COLUMNS.map(c => el("td", {}, num(usage[key][c[0]]))),
+      el("td", {}, money(usage[key].cost, usage[key].unpriced))))));
+}
+
+function modelCard(model) {
+  const uses = model.uses.map(u => u.route + (u.level ? ": запасная " + u.level : ": основная")).join(", ");
+  const notes = [];
+  if (!model.key) notes.push(el("span", { class: "bad" }, "нет ключа — уровень пропускается"));
+  if (model.bypassed_until) notes.push(el("span", { class: "bad" }, "недоступна, запасная до " + clock(model.bypassed_until)));
+  const p = model.prices;
+  return el("div", { class: "card" },
+    el("div", { class: "row" }, el("b", {}, model.model), el("span", { class: "muted" }, model.backend + " · " + model.host), el("span", {}, uses), ...notes),
+    el("div", { class: "muted" }, p
+      ? "цена за млн токенов: вход " + p.input + ", выход " + p.output + ", чтение кеша " + p.cache_read + ", запись " + p.cache_write
+      : "цены не заданы"),
+    usageTable(model.usage));
+}
+
+const RAG_COLUMNS = [["calls", "Обращения"], ["empty", "Пустых"], ["results", "Документов"], ["chars", "Символов"]];
+
+function ragTable(usage) {
+  const row = key => usage[key] || { calls: 0, empty: 0, results: 0, chars: 0, ms: 0, last: 0 };
+  return el("div", { class: "scroll" }, el("table", {},
+    el("tr", {}, el("th", {}, "Период"), ...RAG_COLUMNS.map(c => el("th", {}, c[1])), el("th", {}, "Среднее, мс"), el("th", {}, "Последнее")),
+    ...PERIODS.map(([key, title]) => {
+      const u = row(key);
+      return el("tr", {}, el("td", {}, title), ...RAG_COLUMNS.map(c => el("td", {}, num(u[c[0]]))),
+        el("td", {}, u.calls ? num(Math.round(u.ms / u.calls)) : "—"),
+        el("td", {}, u.last ? new Date(u.last * 1000).toLocaleString("ru-RU") : "—"));
+    })));
+}
+
+function ragCard(index) {
+  const notes = [];
+  if (index.error) notes.push(el("span", { class: "bad" }, "недоступен: " + index.error));
+  return el("div", { class: "card" },
+    el("div", { class: "row" }, el("b", {}, index.name), el("span", { class: "muted" },
+      index.file + " · " + num(index.docs) + " док. · " + num(Math.round(index.bytes / 1024)) + " КБ"), ...notes),
+    index.description ? el("div", { class: "muted" }, index.description) : null,
+    index.sources.length ? el("div", { class: "muted" }, "корпуса: " + index.sources.join(", ")) : null,
+    ragTable(index.usage));
+}
+
+function renderRag(rag) {
+  const recent = rag.recent.length
+    ? el("div", { class: "scroll" }, el("table", {},
+        el("tr", {}, ...["Когда", "Индекс", "Корпус", "Прогон", "Запрос", "Документов"].map(t => el("th", {}, t))),
+        ...rag.recent.map(r => el("tr", {},
+          el("td", {}, new Date(r.ts * 1000).toLocaleString("ru-RU")), el("td", {}, r.rag), el("td", {}, r.source || "—"),
+          el("td", {}, r.run === null ? "—" : String(r.run)), el("td", {}, r.query), el("td", {}, num(r.results))))))
+    : el("div", { class: "muted" }, "Обращений пока не было.");
+  $("rag").replaceChildren(
+    ...(rag.indexes.length ? rag.indexes.map(ragCard) : [el("div", { class: "muted" }, "Индексы не подключены (секция rag конфига).")]),
+    ...rag.others.map(o => el("div", { class: "card" },
+      el("div", { class: "row" }, el("b", {}, o.name === "-" ? "поиск без результата по всем" : o.name), el("span", { class: "muted" }, "вне конфига")),
+      ragTable(o.usage))),
+    el("h2", {}, "Последние обращения"), recent);
+}
+
+async function loadModels() {
+  try {
+    const response = await fetch("/api/models");
+    const data = await response.json();
+    if (!response.ok) return fail(data.error);
+    $("pool").replaceChildren(
+      ...data.pool.map(modelCard),
+      ...(data.others.length ? [el("h2", {}, "Вне пула")] : []),
+      ...data.others.map(m => el("div", { class: "card" },
+        el("div", { class: "row" }, el("b", {}, m.model), el("span", { class: "muted" }, m.backend)),
+        usageTable(m.usage))));
+    renderRag(data.rag);
+  } catch (error) {
+    fail("Бот не отвечает: " + error.message);
+  }
+}
+
+$(onModels ? "models" : onHistory ? "history" : "home").hidden = false;
+$("filter").addEventListener("submit", event => { event.preventDefault(); search(); });
+$("clear").addEventListener("click", () => { $("filter").reset(); search(); });
+$("newer").addEventListener("click", () => { filter.page -= 1; loadHistory(); });
+$("older").addEventListener("click", () => { filter.page += 1; loadHistory(); });
+$("pause").addEventListener("click", () => post(state.paused ? "/api/resume" : "/api/pause"));
+$("add").addEventListener("submit", async event => {
+  event.preventDefault();
+  if (await post("/api/queue", { link: $("mr").value })) $("mr").value = "";
+});
+
+const events = new EventSource("/api/events");
+events.addEventListener("state", event => {
+  const previous = state;
+  state = JSON.parse(event.data);
+  $("link").textContent = "онлайн";
+  $("link").className = "muted";
+  const running = s => s.tasks.map(t => t.id).join();
+  if (onHistory) { if (previous && running(previous) !== running(state)) loadHistory(); }
+  else if (!onModels) renderState();
+  else if (!previous || previous.usage_rev !== state.usage_rev) loadModels();
+});
+events.onerror = () => {
+  $("link").textContent = "нет связи с ботом";
+  $("link").className = "bad";
+};
+setInterval(tick, 1000);
+if (onModels) loadModels();
+if (onHistory) loadHistory();
+</script>
+</body>
+</html>

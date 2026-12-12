@@ -1,0 +1,14 @@
+[package]
+name = "openai"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+jsonschema = { version = "0.64.1", default-features = false }
+model-api.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }
